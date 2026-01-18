@@ -66,6 +66,69 @@ import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
 import os from 'os';
 
+/**
+ * LRU Cache with TTL support for bounded memory usage
+ * Implements size limits and time-based expiration to prevent unbounded growth
+ */
+class LRUCache {
+  constructor(maxSize = 100, ttlMs = 3600000) { // Default: 100 entries, 1 hour TTL
+    this.maxSize = maxSize;
+    this.ttlMs = ttlMs;
+    this.cache = new Map();
+  }
+
+  get(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return undefined;
+
+    // Check if entry has expired
+    if (Date.now() - entry.timestamp > this.ttlMs) {
+      this.cache.delete(key);
+      return undefined;
+    }
+
+    // Move to end (most recently used) by re-inserting
+    this.cache.delete(key);
+    this.cache.set(key, { value: entry.value, timestamp: Date.now() });
+    return entry.value;
+  }
+
+  set(key, value) {
+    // Remove existing entry if present
+    if (this.cache.has(key)) {
+      this.cache.delete(key);
+    }
+
+    // Evict oldest entries if at capacity
+    while (this.cache.size >= this.maxSize) {
+      const oldestKey = this.cache.keys().next().value;
+      this.cache.delete(oldestKey);
+    }
+
+    this.cache.set(key, { value, timestamp: Date.now() });
+  }
+
+  has(key) {
+    const entry = this.cache.get(key);
+    if (!entry) return false;
+
+    // Check if entry has expired
+    if (Date.now() - entry.timestamp > this.ttlMs) {
+      this.cache.delete(key);
+      return false;
+    }
+    return true;
+  }
+
+  clear() {
+    this.cache.clear();
+  }
+
+  get size() {
+    return this.cache.size;
+  }
+}
+
 // Import TaskMaster detection functions
 async function detectTaskMasterFolder(projectPath) {
     try {
@@ -194,8 +257,9 @@ async function detectTaskMasterFolder(projectPath) {
     }
 }
 
-// Cache for extracted project directories
-const projectDirectoryCache = new Map();
+// Cache for extracted project directories with LRU eviction and TTL
+// Max 500 entries, 1 hour TTL - prevents unbounded memory growth
+const projectDirectoryCache = new LRUCache(500, 3600000);
 
 // Clear cache when needed (called when project files change)
 function clearProjectDirectoryCache() {
@@ -548,16 +612,20 @@ async function getProjects() {
 async function getSessions(projectName, limit = 5, offset = 0) {
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
 
+  // Hard cap on entries to prevent unbounded memory growth
+  // This should be enough to identify sessions for most use cases
+  const MAX_ENTRIES = 10000;
+  const MAX_SESSIONS = 500;
+
   try {
     const files = await fs.readdir(projectDir);
-    // agent-*.jsonl files contain session start data at this point. This needs to be revisited
-    // periodically to make sure only accurate data is there and no new functionality is added there
+    // agent-*.jsonl files contain session start data at this point
     const jsonlFiles = files.filter(file => file.endsWith('.jsonl') && !file.startsWith('agent-'));
-    
+
     if (jsonlFiles.length === 0) {
       return { sessions: [], hasMore: false, total: 0 };
     }
-    
+
     // Sort files by modification time (newest first)
     const filesWithStats = await Promise.all(
       jsonlFiles.map(async (file) => {
@@ -567,26 +635,37 @@ async function getSessions(projectName, limit = 5, offset = 0) {
       })
     );
     filesWithStats.sort((a, b) => b.mtime - a.mtime);
-    
+
     const allSessions = new Map();
     const allEntries = [];
     const uuidToSessionMap = new Map();
-    
-    // Collect all sessions and entries from all files
+    let reachedEntryCap = false;
+
+    // Collect sessions and entries from files with bounded accumulation
     for (const { file } of filesWithStats) {
       const jsonlFile = path.join(projectDir, file);
-      const result = await parseJsonlSessions(jsonlFile);
-      
+      const result = await parseJsonlSessions(jsonlFile, MAX_ENTRIES - allEntries.length);
+
       result.sessions.forEach(session => {
-        if (!allSessions.has(session.id)) {
+        if (!allSessions.has(session.id) && allSessions.size < MAX_SESSIONS) {
           allSessions.set(session.id, session);
         }
       });
-      
-      allEntries.push(...result.entries);
-      
-      // Early exit optimization for large projects
-      if (allSessions.size >= (limit + offset) * 2 && allEntries.length >= Math.min(3, filesWithStats.length)) {
+
+      // Only add entries up to the cap
+      const remainingCapacity = MAX_ENTRIES - allEntries.length;
+      if (remainingCapacity > 0) {
+        allEntries.push(...result.entries.slice(0, remainingCapacity));
+      }
+
+      // Early exit conditions
+      if (allEntries.length >= MAX_ENTRIES || allSessions.size >= MAX_SESSIONS) {
+        reachedEntryCap = true;
+        break;
+      }
+
+      // Early exit optimization for pagination - if we have enough sessions
+      if (allSessions.size >= (limit + offset) * 2 && filesWithStats.indexOf({ file }) >= Math.min(3, filesWithStats.length)) {
         break;
       }
     }
@@ -673,10 +752,13 @@ async function getSessions(projectName, limit = 5, offset = 0) {
   }
 }
 
-async function parseJsonlSessions(filePath) {
+async function parseJsonlSessions(filePath, maxEntries = Infinity) {
   const sessions = new Map();
   const entries = [];
   const pendingSummaries = new Map(); // leafUuid -> summary for entries without sessionId
+
+  // Hard cap on sessions per file to prevent memory issues with corrupt/large files
+  const MAX_SESSIONS_PER_FILE = 1000;
 
   try {
     const fileStream = fsSync.createReadStream(filePath);
@@ -689,7 +771,11 @@ async function parseJsonlSessions(filePath) {
       if (line.trim()) {
         try {
           const entry = JSON.parse(line);
-          entries.push(entry);
+
+          // Only accumulate entries if we haven't reached the cap
+          if (entries.length < maxEntries) {
+            entries.push(entry);
+          }
 
           // Handle summary entries that don't have sessionId yet
           if (entry.type === 'summary' && entry.summary && !entry.sessionId && entry.leafUuid) {
@@ -698,6 +784,10 @@ async function parseJsonlSessions(filePath) {
 
           if (entry.sessionId) {
             if (!sessions.has(entry.sessionId)) {
+              // Skip creating new sessions if we've hit the cap
+              if (sessions.size >= MAX_SESSIONS_PER_FILE) {
+                continue;
+              }
               sessions.set(entry.sessionId, {
                 id: entry.sessionId,
                 summary: 'New Session',
@@ -826,23 +916,51 @@ async function parseJsonlSessions(filePath) {
   }
 }
 
-// Get messages for a specific session with pagination support
+// Get messages for a specific session with memory-efficient pagination
+// Uses a two-pass approach: first count total, then collect only needed messages
 async function getSessionMessages(projectName, sessionId, limit = null, offset = 0) {
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
 
   try {
     const files = await fs.readdir(projectDir);
-    // agent-*.jsonl files contain session start data at this point. This needs to be revisited
-    // periodically to make sure only accurate data is there and no new functionality is added there
+    // agent-*.jsonl files contain session start data at this point
     const jsonlFiles = files.filter(file => file.endsWith('.jsonl') && !file.startsWith('agent-'));
-    
+
     if (jsonlFiles.length === 0) {
       return { messages: [], total: 0, hasMore: false };
     }
-    
-    const messages = [];
-    
-    // Process all JSONL files to find messages for this session
+
+    // For backward compatibility: if no limit, use old behavior (collect all)
+    if (limit === null) {
+      const messages = [];
+      for (const file of jsonlFiles) {
+        const jsonlFile = path.join(projectDir, file);
+        const fileStream = fsSync.createReadStream(jsonlFile);
+        const rl = readline.createInterface({
+          input: fileStream,
+          crlfDelay: Infinity
+        });
+
+        for await (const line of rl) {
+          if (line.trim()) {
+            try {
+              const entry = JSON.parse(line);
+              if (entry.sessionId === sessionId) {
+                messages.push(entry);
+              }
+            } catch (parseError) {
+              // Skip malformed lines
+            }
+          }
+        }
+      }
+      return messages.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
+    }
+
+    // Memory-efficient pagination: collect timestamps first, then fetch only needed messages
+    // Pass 1: Collect message timestamps and file locations (lightweight metadata only)
+    const messageIndex = []; // Array of {timestamp, file, lineNum}
+
     for (const file of jsonlFiles) {
       const jsonlFile = path.join(projectDir, file);
       const fileStream = fsSync.createReadStream(jsonlFile);
@@ -850,42 +968,94 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
         input: fileStream,
         crlfDelay: Infinity
       });
-      
+
+      let lineNum = 0;
       for await (const line of rl) {
         if (line.trim()) {
           try {
             const entry = JSON.parse(line);
             if (entry.sessionId === sessionId) {
+              messageIndex.push({
+                timestamp: new Date(entry.timestamp || 0).getTime(),
+                file: file,
+                lineNum: lineNum
+              });
+            }
+          } catch {
+            // Skip malformed lines
+          }
+        }
+        lineNum++;
+      }
+    }
+
+    const total = messageIndex.length;
+    if (total === 0) {
+      return { messages: [], total: 0, hasMore: false };
+    }
+
+    // Sort index by timestamp
+    messageIndex.sort((a, b) => a.timestamp - b.timestamp);
+
+    // Calculate which messages we need (pagination from the end)
+    const startIndex = Math.max(0, total - offset - limit);
+    const endIndex = Math.min(total, total - offset);
+    const hasMore = startIndex > 0;
+
+    if (startIndex >= endIndex) {
+      return { messages: [], total, hasMore: false, offset, limit };
+    }
+
+    // Create a set of (file, lineNum) pairs we need to collect
+    const neededLines = new Set();
+    const neededByFile = new Map(); // file -> Set of lineNums
+
+    for (let i = startIndex; i < endIndex; i++) {
+      const idx = messageIndex[i];
+      neededLines.add(`${idx.file}:${idx.lineNum}`);
+      if (!neededByFile.has(idx.file)) {
+        neededByFile.set(idx.file, new Set());
+      }
+      neededByFile.get(idx.file).add(idx.lineNum);
+    }
+
+    // Pass 2: Collect only the messages we need
+    const messages = [];
+
+    for (const [file, lineNums] of neededByFile) {
+      const jsonlFile = path.join(projectDir, file);
+      const fileStream = fsSync.createReadStream(jsonlFile);
+      const rl = readline.createInterface({
+        input: fileStream,
+        crlfDelay: Infinity
+      });
+
+      let lineNum = 0;
+      for await (const line of rl) {
+        if (lineNums.has(lineNum) && line.trim()) {
+          try {
+            const entry = JSON.parse(line);
+            if (entry.sessionId === sessionId) {
               messages.push(entry);
             }
-          } catch (parseError) {
-            console.warn('Error parsing line:', parseError.message);
+          } catch {
+            // Skip malformed lines
           }
+        }
+        lineNum++;
+
+        // Early exit if we've collected all messages from this file
+        if (messages.length >= limit + offset) {
+          break;
         }
       }
     }
-    
-    // Sort messages by timestamp
-    const sortedMessages = messages.sort((a, b) => 
-      new Date(a.timestamp || 0) - new Date(b.timestamp || 0)
-    );
-    
-    const total = sortedMessages.length;
-    
-    // If no limit is specified, return all messages (backward compatibility)
-    if (limit === null) {
-      return sortedMessages;
-    }
-    
-    // Apply pagination - for recent messages, we need to slice from the end
-    // offset 0 should give us the most recent messages
-    const startIndex = Math.max(0, total - offset - limit);
-    const endIndex = total - offset;
-    const paginatedMessages = sortedMessages.slice(startIndex, endIndex);
-    const hasMore = startIndex > 0;
-    
+
+    // Sort collected messages by timestamp
+    messages.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
+
     return {
-      messages: paginatedMessages,
+      messages,
       total,
       hasMore,
       offset,
@@ -893,7 +1063,7 @@ async function getSessionMessages(projectName, sessionId, limit = null, offset =
     };
   } catch (error) {
     console.error(`Error reading messages for session ${sessionId}:`, error);
-    return limit === null ? [] : { messages: [], total: 0, hasMore: false };
+    return { messages: [], total: 0, hasMore: false };
   }
 }
 
@@ -915,51 +1085,96 @@ async function renameProject(projectName, newDisplayName) {
   return true;
 }
 
-// Delete a session from a project
+// Delete a session from a project using streaming to minimize memory usage
 async function deleteSession(projectName, sessionId) {
   const projectDir = path.join(os.homedir(), '.claude', 'projects', projectName);
-  
+
   try {
     const files = await fs.readdir(projectDir);
     const jsonlFiles = files.filter(file => file.endsWith('.jsonl'));
-    
+
     if (jsonlFiles.length === 0) {
       throw new Error('No session files found for this project');
     }
-    
-    // Check all JSONL files to find which one contains the session
+
+    // Process each JSONL file using streaming to avoid loading entire files into memory
     for (const file of jsonlFiles) {
       const jsonlFile = path.join(projectDir, file);
-      const content = await fs.readFile(jsonlFile, 'utf8');
-      const lines = content.split('\n').filter(line => line.trim());
-      
-      // Check if this file contains the session
-      const hasSession = lines.some(line => {
-        try {
-          const data = JSON.parse(line);
-          return data.sessionId === sessionId;
-        } catch {
-          return false;
-        }
+      const tempFile = path.join(projectDir, `.${file}.tmp`);
+
+      // First pass: check if file contains the session using streaming
+      let hasSession = false;
+      const checkStream = fsSync.createReadStream(jsonlFile);
+      const checkRl = readline.createInterface({
+        input: checkStream,
+        crlfDelay: Infinity
       });
-      
-      if (hasSession) {
-        // Filter out all entries for this session
-        const filteredLines = lines.filter(line => {
+
+      for await (const line of checkRl) {
+        if (line.trim()) {
           try {
             const data = JSON.parse(line);
-            return data.sessionId !== sessionId;
+            if (data.sessionId === sessionId) {
+              hasSession = true;
+              break; // Found it, no need to continue
+            }
           } catch {
-            return true; // Keep malformed lines
+            // Skip malformed lines
           }
-        });
-        
-        // Write back the filtered content
-        await fs.writeFile(jsonlFile, filteredLines.join('\n') + (filteredLines.length > 0 ? '\n' : ''));
-        return true;
+        }
       }
+
+      if (!hasSession) {
+        continue; // Session not in this file, try next
+      }
+
+      // Second pass: stream filter to temp file (only reads one line at a time)
+      const readStream = fsSync.createReadStream(jsonlFile);
+      const writeStream = fsSync.createWriteStream(tempFile);
+      const rl = readline.createInterface({
+        input: readStream,
+        crlfDelay: Infinity
+      });
+
+      let hasContent = false;
+
+      for await (const line of rl) {
+        if (line.trim()) {
+          try {
+            const data = JSON.parse(line);
+            // Keep lines that don't belong to the session being deleted
+            if (data.sessionId !== sessionId) {
+              writeStream.write(line + '\n');
+              hasContent = true;
+            }
+          } catch {
+            // Keep malformed lines
+            writeStream.write(line + '\n');
+            hasContent = true;
+          }
+        }
+      }
+
+      // Close the write stream and wait for it to finish
+      await new Promise((resolve, reject) => {
+        writeStream.end(err => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+
+      // Replace original file with filtered temp file
+      if (hasContent) {
+        await fs.rename(tempFile, jsonlFile);
+      } else {
+        // If file is now empty, delete it
+        await fs.unlink(tempFile);
+        await fs.unlink(jsonlFile);
+      }
+
+      return true;
     }
-    
+
     throw new Error(`Session ${sessionId} not found in any files`);
   } catch (error) {
     console.error(`Error deleting session ${sessionId} from project ${projectName}:`, error);
@@ -1312,7 +1527,8 @@ async function parseCodexSessionFile(filePath) {
   }
 }
 
-// Get messages for a specific Codex session
+// Get messages for a specific Codex session with memory-efficient pagination
+// Uses a sliding window buffer to only keep messages needed for the requested range
 async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
   try {
     const codexSessionsDir = path.join(os.homedir(), '.codex', 'sessions');
@@ -1343,14 +1559,6 @@ async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
       return { messages: [], total: 0, hasMore: false };
     }
 
-    const messages = [];
-    let tokenUsage = null;
-    const fileStream = fsSync.createReadStream(sessionFilePath);
-    const rl = readline.createInterface({
-      input: fileStream,
-      crlfDelay: Infinity
-    });
-
     // Helper to extract text from Codex content array
     const extractText = (content) => {
       if (!Array.isArray(content)) return content;
@@ -1368,12 +1576,132 @@ async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
         .join('\n');
     };
 
+    // Helper to parse a message from an entry
+    const parseMessage = (entry) => {
+      // Extract messages from response_item
+      if (entry.type === 'response_item' && entry.payload?.type === 'message') {
+        const content = entry.payload.content;
+        const role = entry.payload.role || 'assistant';
+        const textContent = extractText(content);
+
+        // Skip system context messages (environment_context)
+        if (textContent?.includes('<environment_context>')) {
+          return null;
+        }
+
+        // Only add if there's actual content
+        if (textContent?.trim()) {
+          return {
+            type: role === 'user' ? 'user' : 'assistant',
+            timestamp: entry.timestamp,
+            message: { role, content: textContent }
+          };
+        }
+      }
+
+      if (entry.type === 'response_item' && entry.payload?.type === 'reasoning') {
+        const summaryText = entry.payload.summary?.map(s => s.text).filter(Boolean).join('\n');
+        if (summaryText?.trim()) {
+          return {
+            type: 'thinking',
+            timestamp: entry.timestamp,
+            message: { role: 'assistant', content: summaryText }
+          };
+        }
+      }
+
+      if (entry.type === 'response_item' && entry.payload?.type === 'function_call') {
+        let toolName = entry.payload.name;
+        let toolInput = entry.payload.arguments;
+
+        if (toolName === 'shell_command') {
+          toolName = 'Bash';
+          try {
+            const args = JSON.parse(entry.payload.arguments);
+            toolInput = JSON.stringify({ command: args.command });
+          } catch (e) { /* Keep original */ }
+        }
+
+        return {
+          type: 'tool_use',
+          timestamp: entry.timestamp,
+          toolName, toolInput,
+          toolCallId: entry.payload.call_id
+        };
+      }
+
+      if (entry.type === 'response_item' && entry.payload?.type === 'function_call_output') {
+        return {
+          type: 'tool_result',
+          timestamp: entry.timestamp,
+          toolCallId: entry.payload.call_id,
+          output: entry.payload.output
+        };
+      }
+
+      if (entry.type === 'response_item' && entry.payload?.type === 'custom_tool_call') {
+        const toolName = entry.payload.name || 'custom_tool';
+        const input = entry.payload.input || '';
+
+        if (toolName === 'apply_patch') {
+          const fileMatch = input.match(/\*\*\* Update File: (.+)/);
+          const filePath = fileMatch ? fileMatch[1].trim() : 'unknown';
+          const lines = input.split('\n');
+          const oldLines = [], newLines = [];
+
+          for (const line of lines) {
+            if (line.startsWith('-') && !line.startsWith('---')) oldLines.push(line.substring(1));
+            else if (line.startsWith('+') && !line.startsWith('+++')) newLines.push(line.substring(1));
+          }
+
+          return {
+            type: 'tool_use',
+            timestamp: entry.timestamp,
+            toolName: 'Edit',
+            toolInput: JSON.stringify({ file_path: filePath, old_string: oldLines.join('\n'), new_string: newLines.join('\n') }),
+            toolCallId: entry.payload.call_id
+          };
+        }
+
+        return {
+          type: 'tool_use',
+          timestamp: entry.timestamp,
+          toolName, toolInput: input,
+          toolCallId: entry.payload.call_id
+        };
+      }
+
+      if (entry.type === 'response_item' && entry.payload?.type === 'custom_tool_call_output') {
+        return {
+          type: 'tool_result',
+          timestamp: entry.timestamp,
+          toolCallId: entry.payload.call_id,
+          output: entry.payload.output || ''
+        };
+      }
+
+      return null;
+    };
+
+    let tokenUsage = null;
+    const fileStream = fsSync.createReadStream(sessionFilePath);
+    const rl = readline.createInterface({
+      input: fileStream,
+      crlfDelay: Infinity
+    });
+
+    // For paginated requests, use a sliding window buffer
+    // For non-paginated requests (limit === null), collect all messages
+    const bufferSize = limit !== null ? (limit + offset) : Infinity;
+    const messages = [];
+    let totalCount = 0;
+
     for await (const line of rl) {
       if (line.trim()) {
         try {
           const entry = JSON.parse(line);
 
-          // Extract token usage from token_count events (keep latest)
+          // Extract token usage (keep latest)
           if (entry.type === 'event_msg' && entry.payload?.type === 'token_count' && entry.payload?.info) {
             const info = entry.payload.info;
             if (info.total_token_usage) {
@@ -1384,133 +1712,21 @@ async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
             }
           }
 
-          // Extract messages from response_item
-          if (entry.type === 'response_item' && entry.payload?.type === 'message') {
-            const content = entry.payload.content;
-            const role = entry.payload.role || 'assistant';
-            const textContent = extractText(content);
+          const msg = parseMessage(entry);
+          if (msg) {
+            totalCount++;
 
-            // Skip system context messages (environment_context)
-            if (textContent?.includes('<environment_context>')) {
-              continue;
-            }
-
-            // Only add if there's actual content
-            if (textContent?.trim()) {
-              messages.push({
-                type: role === 'user' ? 'user' : 'assistant',
-                timestamp: entry.timestamp,
-                message: {
-                  role: role,
-                  content: textContent
-                }
-              });
-            }
-          }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'reasoning') {
-            const summaryText = entry.payload.summary
-              ?.map(s => s.text)
-              .filter(Boolean)
-              .join('\n');
-            if (summaryText?.trim()) {
-              messages.push({
-                type: 'thinking',
-                timestamp: entry.timestamp,
-                message: {
-                  role: 'assistant',
-                  content: summaryText
-                }
-              });
-            }
-          }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'function_call') {
-            let toolName = entry.payload.name;
-            let toolInput = entry.payload.arguments;
-
-            // Map Codex tool names to Claude equivalents
-            if (toolName === 'shell_command') {
-              toolName = 'Bash';
-              try {
-                const args = JSON.parse(entry.payload.arguments);
-                toolInput = JSON.stringify({ command: args.command });
-              } catch (e) {
-                // Keep original if parsing fails
+            // For paginated requests, use sliding window
+            if (limit !== null) {
+              messages.push(msg);
+              // Keep only the most recent bufferSize messages
+              if (messages.length > bufferSize) {
+                messages.shift();
               }
-            }
-
-            messages.push({
-              type: 'tool_use',
-              timestamp: entry.timestamp,
-              toolName: toolName,
-              toolInput: toolInput,
-              toolCallId: entry.payload.call_id
-            });
-          }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'function_call_output') {
-            messages.push({
-              type: 'tool_result',
-              timestamp: entry.timestamp,
-              toolCallId: entry.payload.call_id,
-              output: entry.payload.output
-            });
-          }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'custom_tool_call') {
-            const toolName = entry.payload.name || 'custom_tool';
-            const input = entry.payload.input || '';
-
-            if (toolName === 'apply_patch') {
-              // Parse Codex patch format and convert to Claude Edit format
-              const fileMatch = input.match(/\*\*\* Update File: (.+)/);
-              const filePath = fileMatch ? fileMatch[1].trim() : 'unknown';
-
-              // Extract old and new content from patch
-              const lines = input.split('\n');
-              const oldLines = [];
-              const newLines = [];
-
-              for (const line of lines) {
-                if (line.startsWith('-') && !line.startsWith('---')) {
-                  oldLines.push(line.substring(1));
-                } else if (line.startsWith('+') && !line.startsWith('+++')) {
-                  newLines.push(line.substring(1));
-                }
-              }
-
-              messages.push({
-                type: 'tool_use',
-                timestamp: entry.timestamp,
-                toolName: 'Edit',
-                toolInput: JSON.stringify({
-                  file_path: filePath,
-                  old_string: oldLines.join('\n'),
-                  new_string: newLines.join('\n')
-                }),
-                toolCallId: entry.payload.call_id
-              });
             } else {
-              messages.push({
-                type: 'tool_use',
-                timestamp: entry.timestamp,
-                toolName: toolName,
-                toolInput: input,
-                toolCallId: entry.payload.call_id
-              });
+              messages.push(msg);
             }
           }
-
-          if (entry.type === 'response_item' && entry.payload?.type === 'custom_tool_call_output') {
-            messages.push({
-              type: 'tool_result',
-              timestamp: entry.timestamp,
-              toolCallId: entry.payload.call_id,
-              output: entry.payload.output || ''
-            });
-          }
-
         } catch (parseError) {
           // Skip malformed lines
         }
@@ -1520,18 +1736,17 @@ async function getCodexSessionMessages(sessionId, limit = null, offset = 0) {
     // Sort by timestamp
     messages.sort((a, b) => new Date(a.timestamp || 0) - new Date(b.timestamp || 0));
 
-    const total = messages.length;
-
     // Apply pagination if limit is specified
     if (limit !== null) {
-      const startIndex = Math.max(0, total - offset - limit);
-      const endIndex = total - offset;
+      // Messages are already limited to bufferSize, now apply offset
+      const startIndex = Math.max(0, messages.length - offset - limit);
+      const endIndex = Math.max(0, messages.length - offset);
       const paginatedMessages = messages.slice(startIndex, endIndex);
-      const hasMore = startIndex > 0;
+      const hasMore = totalCount > offset + limit;
 
       return {
         messages: paginatedMessages,
-        total,
+        total: totalCount,
         hasMore,
         offset,
         limit,
